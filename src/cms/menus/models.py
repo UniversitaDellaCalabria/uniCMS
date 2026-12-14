@@ -2,7 +2,7 @@ import sys
 
 from copy import deepcopy
 
-from django.db.models import Q
+from django.db.models import Prefetch
 from django.utils.translation import gettext_lazy as _
 
 from cms.api.utils import check_user_permission_on_object
@@ -59,13 +59,12 @@ class NavigationBar(TimeStampedModel, ActivableModel, CreatedModifiedBy,
         return items
 
     def serialize(self, lang=settings.LANGUAGE, only_active=True):
-        data = []
-        childs = NavigationBarItem.objects.filter(menu=self, parent=None)
-        if only_active:
-            childs = childs.filter(is_active=True)
-        for child in childs:
-            ser_child = child.serialize(deep=True, lang=lang, only_active=only_active)
-            data.append(ser_child)
+        tree = NavigationBarItem.load_tree(menu_id=self.pk,
+                                           lang=lang,
+                                           only_active=only_active)
+        data = [root.serialize(deep=True, lang=lang,
+                               only_active=only_active, tree=tree)
+                for root in tree.get(None, [])]
         return dict(name=self.name, is_active=self.is_active, childs=data)
 
     def get_menu(self):
@@ -131,11 +130,34 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
         else:
             return ''
 
-    def localized(self, lang=settings.LANGUAGE, **kwargs):
-        i18n = NavigationBarItemLocalization.objects.filter(item=self,
-                                                            language=lang,
+    @staticmethod
+    def _i18n_prefetch(lang):
+        i18n = NavigationBarItemLocalization.objects.filter(language=lang,
                                                             is_active=True)\
-                                                    .first()
+                                                    .order_by('pk')
+        return Prefetch('navigationbaritemlocalization_set',
+                        queryset=i18n,
+                        to_attr='_i18n')
+
+    @classmethod
+    def load_tree(cls, menu_id, lang=settings.LANGUAGE, only_active=True):
+        """
+        loads all the items of a menu with a fixed number of queries
+        and returns them grouped by parent_id (None for root items)
+        """
+        items = cls.objects.filter(menu_id=menu_id)
+        if only_active:
+            items = items.filter(is_active=True)
+        items = items.select_related('parent', 'menu',
+                                     'webpath__site', 'webpath__alias')\
+                     .prefetch_related(cls._i18n_prefetch(lang))\
+                     .order_by('order')
+        tree = {}
+        for item in items:
+            tree.setdefault(item.parent_id, []).append(item)
+        return tree
+
+    def _apply_localization(self, i18n, lang):
         if i18n:
             self.name = i18n.name
             self.url = i18n.url or self.url
@@ -144,8 +166,15 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
             self.language = None
         return self
 
+    def localized(self, lang=settings.LANGUAGE, **kwargs):
+        i18n = NavigationBarItemLocalization.objects.filter(item=self,
+                                                            language=lang,
+                                                            is_active=True)\
+                                                    .first()
+        return self._apply_localization(i18n, lang)
+
     def serialize(self, lang=settings.LANGUAGE, deep=False,
-                  level=0, only_active=True):
+                  level=0, only_active=True, tree=None):
         data = dict(
             id=self.pk,
             menu_id=self.menu_id,
@@ -161,10 +190,18 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
             level=level,
         )
         if deep:
+            if tree is None:
+                tree = self.load_tree(menu_id=self.menu_id,
+                                      lang=lang,
+                                      only_active=only_active)
             data['childs'] = []
-            for child in self.get_childs(lang=lang, only_active=only_active):
-                ser_child = child.serialize(deep=deep, level=level + 1,
-                                            only_active=only_active)
+            for child in tree.get(self.pk, []):
+                child._apply_localization(child._i18n[0] if child._i18n else None,
+                                          lang)
+                ser_child = child.serialize(lang=lang, deep=deep,
+                                            level=level + 1,
+                                            only_active=only_active,
+                                            tree=tree)
                 data['childs'].append(ser_child)
         return data
 
@@ -172,35 +209,45 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
                    lang=settings.LANGUAGE,
                    only_active=True,
                    exclude=None):
-        if self.pk:
-            q_base = Q(parent=self, menu=self.menu)
-            q_active = Q(is_active=True) if only_active else Q()
+        if not self.pk:
+            return None
 
-            items = NavigationBarItem.objects.filter(q_base, q_active)\
-                                             .select_related('parent')\
-                                             .select_related('menu')\
-                                             .order_by('order')
-            # if only_active:
-                # items = items.filter(is_active=True)
-            if exclude:
-                items = items.exclude(pk=exclude.pk)
-            # if getattr(self, 'language', lang):
-            for item in items:
-                item.localized(lang)
-            return items
-        return None
+        items = NavigationBarItem.objects.filter(parent=self,
+                                                 menu_id=self.menu_id)
+        if only_active:
+            items = items.filter(is_active=True)
+        if exclude:
+            items = items.exclude(pk=exclude.pk)
+
+        # localizations in a single query instead of one per item
+        items = items.select_related('parent', 'menu')\
+                     .prefetch_related(self._i18n_prefetch(lang))\
+                     .order_by('order')
+        # evaluates the queryset: localized items stay in its result cache
+        for item in items:
+            item._apply_localization(item._i18n[0] if item._i18n else None,
+                                     lang)
+        return items
 
     def item_in_childs(self, item):
         """
         tells us if a menu item is in self childs tree
         """
-        if not item: return False
-        childs = self.get_childs(only_active=False)
-        if not childs: return False
-        if item in childs:
-            return True
-        for child in childs:
-            if child.item_in_childs(item): return True
+        if not item or not self.pk or not item.pk: return False
+        # whole menu structure in a single query
+        childs_map = {}
+        for pk, parent_id in NavigationBarItem.objects\
+                                              .filter(menu_id=self.menu_id)\
+                                              .values_list('pk', 'parent_id'):
+            childs_map.setdefault(parent_id, []).append(pk)
+        stack = list(childs_map.get(self.pk, []))
+        visited = set()
+        while stack:
+            pk = stack.pop()
+            if pk == item.pk: return True
+            if pk in visited: continue
+            visited.add(pk)
+            stack.extend(childs_map.get(pk, []))
         return False
 
     def get_menu(self):
