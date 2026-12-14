@@ -513,3 +513,71 @@ class PublicationPreviewQueriesUnitTest(TestCase):
             self.assertEqual(page_pubs[0].publication.title, 'pub eng')
             [c.name for c in page_pubs[0].publication.categories]
             page_pubs[0].publication.image_url()
+
+
+class PublicationListsQueriesUnitTest(TestCase):
+
+    def _pubs_with_parent_webpath(self, count, path):
+        pub = PublicationUnitTest.create_pub(count=count, webpath_path=path)
+        webpath = pub.get_publication_context().webpath
+        # a parents chain, serialized for each item by WebPathSerializer
+        parent = ContextUnitTest.create_webpath(path=f'{path}-parent',
+                                                site=webpath.site)
+        webpath.parent = parent
+        webpath.save()
+        return webpath, parent
+
+    def _api_queries(self, webpath):
+        url = reverse('unicms_api:api-news-by-contexts',
+                      kwargs={'webpath_id': webpath.pk})
+        with CaptureQueriesContext(connection) as ctx:
+            res = Client().get(url)
+        self.assertEqual(res.status_code, 200)
+        return len(ctx.captured_queries), res.json()['results']
+
+    def test_api_publications_by_context_queries(self):
+        few, few_results = self._api_queries(self._pubs_with_parent_webpath(1, 'api-few')[0])
+        webpath, parent = self._pubs_with_parent_webpath(5, 'api-many')
+        many, many_results = self._api_queries(webpath)
+        self.assertEqual(len(few_results), 1)
+        self.assertEqual(len(many_results), 5)
+        # number of queries doesn't depend on the number of publications
+        self.assertEqual(few, many)
+        for item in many_results:
+            self.assertEqual(item['webpath']['id'], webpath.pk)
+            self.assertEqual(item['webpath']['parent']['id'], parent.pk)
+            self.assertEqual(item['publication']['tags'], ['ciao'])
+            self.assertEqual(item['publication']['category_data'][0]['name'], 'main')
+            self.assertTrue(item['path'].startswith(webpath.get_full_path()))
+            self.assertIn(f"{item['publication']['id']}-{item['publication']['slug']}",
+                          item['path'])
+
+    def _rss_queries(self, count, path):
+        from cms.publications.handlers import PublicationRssHandler
+
+        pub = PublicationUnitTest.create_pub(count=count, webpath_path=path)
+        webpath = pub.get_publication_context().webpath
+        page = PageUnitTest.create_page(webpath=webpath)
+        req = RequestFactory().get('/')
+        req.LANGUAGE_CODE = 'en'
+        # only the methods used to build the items
+        handler = PublicationRssHandler.__new__(PublicationRssHandler)
+        handler.request = req
+        handler.page = page
+        with CaptureQueriesContext(connection) as ctx:
+            items = list(handler.items())
+            data = [(handler.item_title(i),
+                     handler.item_categories(i),
+                     i.get_absolute_url())
+                    for i in items]
+        return len(ctx.captured_queries), data
+
+    def test_rss_items_queries(self):
+        few, few_data = self._rss_queries(1, 'rss-few')
+        many, many_data = self._rss_queries(5, 'rss-many')
+        self.assertEqual(len(few_data), 1)
+        self.assertEqual(len(many_data), 5)
+        self.assertEqual(few, many)
+        # localized, with categories
+        self.assertEqual({d[0] for d in many_data}, {'pub eng'})
+        self.assertEqual(many_data[0][1], ['main'])

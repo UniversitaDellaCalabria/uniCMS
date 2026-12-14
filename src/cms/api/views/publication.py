@@ -75,8 +75,29 @@ class ApiPublicationsByContext(generics.ListAPIView):
         category = self.request.GET.get('category')
         if category:
             query_params['publication__category__pk'] = category
-        pubcontx = PublicationContext.objects.filter(**query_params)
+        # related objects read by the serializers,
+        # without a query for each item
+        pubcontx = PublicationContext.objects\
+                                     .filter(**query_params)\
+                                     .select_related('publication__preview_image',
+                                                     'publication__presentation_image',
+                                                     'webpath__site',
+                                                     'webpath__parent',
+                                                     'webpath__alias')\
+                                     .prefetch_related('publication__category',
+                                                       'publication__tags')
         return pubcontx
+
+    def paginate_queryset(self, queryset):
+        page = super().paginate_queryset(queryset)
+        # all the items have the same webpath: they share a single instance,
+        # so that its relations (site, parents chain, alias) serialized by
+        # WebPathSerializer are loaded once and not for each item
+        if page:
+            webpath = page[0].webpath
+            for item in page[1:]:
+                item.webpath = webpath
+        return page
 
 
 class ApiPublicationsByContextCategorySchema(AutoSchema):

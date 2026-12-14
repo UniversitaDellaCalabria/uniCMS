@@ -12,7 +12,7 @@ from cms.contexts.handlers import BaseContentHandler
 from cms.contexts.utils import contextualize_template, sanitize_path
 from cms.pages.models import Page
 
-from . models import Category, PublicationContext
+from . models import Category, Publication, PublicationContext
 from . settings import CMS_PUBLICATION_LIST_PREFIX_PATH, CMS_PAGE_SIZE
 from . utils import publication_context_base_filter
 
@@ -160,7 +160,11 @@ class PublicationRssHandler(BaseContentHandler, Feed):
                                   .filter(query_category,
                                           webpath=self.page.webpath,
                                           **query_params)\
-                                  .select_related('publication')[:10]
+                                  .select_related('publication',
+                                                  'webpath',
+                                                  'webpath__alias')
+        # categories and localizations without a query for each item
+        items = Publication.preview_related(items, prefix='publication__')[:10]
 
         # i18n
         lang = getattr(self.request, 'LANGUAGE_CODE', None)
@@ -185,7 +189,8 @@ class PublicationRssHandler(BaseContentHandler, Feed):
         return item.date_start
 
     def item_categories(self, item):
-        return item.publication.categories.values_list('name', flat=True)
+        # prefetched categories
+        return [category.name for category in item.publication.categories]
 
     def item_content_encoded(self, item):
         return item.publication.content
