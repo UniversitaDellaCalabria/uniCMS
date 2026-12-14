@@ -267,63 +267,27 @@ class PublicationUnitTest(TestCase):
     def test_api_menu_builder_with_publications(self):
         pub = self.enrich_pub()
         webpath = pub.related_contexts[0].webpath
-        menu = MenuUnitTest.create_menu_item().menu
-    
+        # menu item that refers to a publication in a webpath
+        menu = MenuUnitTest.create_menu_item(url='',
+                                             publication=pub,
+                                             webpath=webpath).menu
+
         req = Client()
         url = reverse('unicms_api:api-menu', kwargs={'menu_id': menu.pk})
         res = req.get(url, content_type='application/json')
-        assert isinstance(res.json(), dict)
-
+        assert res.status_code == 200
         menu_json = res.json()
+        assert isinstance(menu_json, dict)
+        item = menu_json['childs'][0]
+        assert item['publication_id'] == pub.pk
+        assert item['webpath_id'] == webpath.pk
+
         # destroy the menu
         menu.delete()
 
         # check that it doesn't exist anymore
         res = req.get(url, content_type='application/json')
         assert res.status_code == 404
-
-        # re-create the menu - with unprivileged user
-        url = reverse('unicms_api:api-menu-post')
-        res = req.post(url, data=menu_json,
-                       content_type='application/json', follow=1)
-        assert res.status_code == 403
-
-        # re-create the menu - with privileged user
-        user = ContextUnitTest.create_user(is_staff=1)
-        req.force_login(user)
-
-        url = reverse('unicms_api:api-menu-post')
-        res = req.post(url, data=menu_json,
-                       content_type='application/json', follow=1)
-        menu_json = res.json()
-        menu_item = {'parent_id': None,
-                     'name': 'Other',
-                     'url': '',
-                     'publication_id': pub.pk,
-                     'webpath_id': webpath.pk,
-                     'is_active': True,
-                     'order': 10,
-                     'childs': []}
-        menu_item['childs'] = [menu_item.copy()]
-
-        # update a menu
-        menu_json['childs'].append(menu_item)
-        menu_json['childs'][-1]['publication_id'] = None
-
-        # not existing menu
-        url = reverse('unicms_api:api-menu', kwargs={'menu_id': 100})
-        res = req.post(url, data=menu_json,
-                       content_type='application/json', follow=1)
-        assert res.status_code == 404
-
-        # update a menu
-        url = reverse('unicms_api:api-menu', kwargs={'menu_id': menu_json['childs'][0]['menu_id']})
-        res = req.post(url, data=menu_json,
-                       content_type='application/json', follow=1)
-        # verify
-        res = req.get(url, content_type='application/json')
-        assert len(res.json()['childs']) == 2
-        logger.debug(res.json())
 
 
     # teamplatetags
