@@ -75,5 +75,130 @@ class MenuUnitTest(TestCase):
         menu_loc.__str__()
 
 
+from cms.contexts.tests import ContextUnitTest
 
 
+class MenuTreeQueriesUnitTest(TestCase):
+
+    def setUp(self):
+        self.menu = NavigationBar.objects.create(name='menu', is_active=True)
+        self.webpath = ContextUnitTest.create_webpath(path='menu-path')
+        self.root = NavigationBarItem.objects.create(menu=self.menu, name='root',
+                                                     url='https://example.org',
+                                                     order=1, is_active=True)
+        self.child = NavigationBarItem.objects.create(menu=self.menu, name='child',
+                                                      parent=self.root,
+                                                      webpath=self.webpath,
+                                                      order=1, is_active=True)
+        self.inactive = NavigationBarItem.objects.create(menu=self.menu, name='inactive',
+                                                         parent=self.root,
+                                                         order=2, is_active=False)
+        self.grandchild = NavigationBarItem.objects.create(menu=self.menu, name='grandchild',
+                                                           parent=self.child,
+                                                           is_active=True)
+
+    def test_childs(self):
+        self.assertEqual(list(self.root.get_childs()), [self.child])
+        self.assertEqual(list(self.root.get_childs(only_active=False)),
+                         [self.child, self.inactive])
+        self.assertEqual(list(self.root.get_childs(only_active=False,
+                                                   exclude=self.child)),
+                         [self.inactive])
+        # unsaved item
+        self.assertIsNone(NavigationBarItem(menu=self.menu, name='new').get_childs())
+
+    def test_childs_queries(self):
+        # one query for the items, one for their localizations,
+        # regardless of the number of childs
+        for i in range(5):
+            item = NavigationBarItem.objects.create(menu=self.menu,
+                                                    parent=self.root,
+                                                    name=f'extra {i}',
+                                                    is_active=True)
+            NavigationBarItemLocalization.objects.create(item=item,
+                                                         language='it',
+                                                         name=f'extra it {i}',
+                                                         is_active=True)
+        with self.assertNumQueries(2):
+            childs = list(self.root.get_childs(lang='it'))
+        self.assertEqual(len(childs), 6)
+        self.assertIn('extra it 0', [c.name for c in childs])
+        # items without localization keep their name
+        self.assertIn('child', [c.name for c in childs])
+
+    def test_localization(self):
+        NavigationBarItemLocalization.objects.create(item=self.child, language='it',
+                                                     name='figlio',
+                                                     url='https://example.org/it',
+                                                     is_active=True)
+        NavigationBarItemLocalization.objects.create(item=self.grandchild,
+                                                     language='it',
+                                                     name='nipote',
+                                                     is_active=True)
+        childs = self.root.get_childs(lang='it')
+        self.assertEqual([c.name for c in childs], ['figlio'])
+        self.assertEqual(childs[0].url, 'https://example.org/it')
+        self.assertEqual(childs[0].language, 'it')
+        # all levels of the serialized tree are localized
+        data = self.menu.serialize(lang='it')
+        self.assertEqual(data['childs'][0]['childs'][0]['name'], 'figlio')
+        self.assertEqual(data['childs'][0]['childs'][0]['childs'][0]['name'],
+                         'nipote')
+        data = self.root.serialize(lang='it', deep=True)
+        self.assertEqual(data['childs'][0]['childs'][0]['name'], 'nipote')
+
+    def test_serialize(self):
+        data = self.menu.serialize()
+        root = data['childs'][0]
+        # inactive child is excluded
+        self.assertEqual([c['name'] for c in root['childs']], ['child'])
+        child = root['childs'][0]
+        self.assertEqual(child['parent_id'], self.root.pk)
+        self.assertEqual(child['level'], 1)
+        self.assertEqual(child['childs'][0]['name'], 'grandchild')
+        self.assertEqual(child['childs'][0]['level'], 2)
+        # inactive items included
+        data = self.menu.serialize(only_active=False)
+        names = [c['name'] for c in data['childs'][0]['childs']]
+        self.assertEqual(names, ['child', 'inactive'])
+
+    def test_serialize_queries(self):
+        # items + localizations, regardless of the tree size
+        parent = self.grandchild
+        for i in range(5):
+            parent = NavigationBarItem.objects.create(menu=self.menu,
+                                                      parent=parent,
+                                                      name=f'level {i}',
+                                                      webpath=self.webpath,
+                                                      is_active=True)
+        with self.assertNumQueries(2):
+            data = self.menu.serialize(lang='it')
+        node = data['childs'][0]['childs'][0]['childs'][0]
+        for i in range(5):
+            node = node['childs'][0]
+            self.assertEqual(node['name'], f'level {i}')
+            self.assertEqual(node['link'], self.webpath.get_site_path())
+
+    def test_item_in_childs(self):
+        self.assertFalse(self.root.item_in_childs(None))
+        self.assertTrue(self.root.item_in_childs(self.child))
+        # inactive childs are included
+        self.assertTrue(self.root.item_in_childs(self.inactive))
+        # nested child
+        self.assertTrue(self.root.item_in_childs(self.grandchild))
+        self.assertFalse(self.child.item_in_childs(self.root))
+        # leaf
+        self.assertFalse(self.grandchild.item_in_childs(self.root))
+        # unsaved items
+        new = NavigationBarItem(menu=self.menu, name='new')
+        self.assertFalse(new.item_in_childs(self.root))
+        self.assertFalse(self.root.item_in_childs(new))
+
+    def test_item_in_childs_queries(self):
+        with self.assertNumQueries(1):
+            self.assertTrue(self.root.item_in_childs(self.grandchild))
+
+    def test_parent_loop(self):
+        self.root.parent = self.grandchild
+        with self.assertRaises(Exception):
+            self.root.save()
