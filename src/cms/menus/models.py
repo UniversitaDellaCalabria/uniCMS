@@ -50,12 +50,23 @@ class NavigationBar(TimeStampedModel, ActivableModel, CreatedModifiedBy,
         verbose_name_plural = _("Context Navigation Menus")
 
     def get_items(self, lang=settings.LANGUAGE, **kwargs):
-        items = []
-        for i in NavigationBarItem.objects.filter(menu=self,
-                                                  is_active=True,
-                                                  **kwargs).order_by('order'):
-            items.append(i.localized(lang=lang))
-        return items
+        """
+        returns the localized active items matching kwargs.
+        The whole active tree is preloaded on each item,
+        so that get_childs() on them (and on their childs)
+        doesn't hit the database
+        """
+        tree = NavigationBarItem.load_localized_tree(menu_id=self.pk,
+                                                     lang=lang)
+        by_pk = {item.pk: item
+                 for childs in tree.values()
+                 for item in childs}
+        pks = NavigationBarItem.objects.filter(menu=self,
+                                               is_active=True,
+                                               **kwargs)\
+                                       .order_by('order')\
+                                       .values_list('pk', flat=True)
+        return [by_pk[pk] for pk in pks if pk in by_pk]
 
     def serialize(self, lang=settings.LANGUAGE, only_active=True):
         tree = NavigationBarItem.load_tree(menu_id=self.pk,
@@ -155,6 +166,37 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
             tree.setdefault(item.parent_id, []).append(item)
         return tree
 
+    @classmethod
+    def load_localized_tree(cls, menu_id, lang=settings.LANGUAGE, trees=None):
+        """
+        loads the active tree of a menu, localized in lang.
+        Every item keeps a reference to "trees" (a dict lang: tree,
+        shared by all the items loaded together), so that
+        get_childs() and has_childs() don't hit the database
+        """
+        trees = {} if trees is None else trees
+        tree = cls.load_tree(menu_id=menu_id, lang=lang, only_active=True)
+        for childs in tree.values():
+            for item in childs:
+                item._apply_localization(item._i18n[0] if item._i18n else None,
+                                         lang)
+                item._trees = trees
+        trees[lang] = tree
+        return tree
+
+    def _get_tree(self, lang):
+        trees = getattr(self, '_trees', None)
+        if trees is None:
+            # self wasn't loaded with a tree: the new tree is shared
+            # only with the loaded items, not kept on self
+            # (it could become stale on a long living instance)
+            trees = {}
+        if lang not in trees:
+            self.load_localized_tree(menu_id=self.menu_id,
+                                     lang=lang,
+                                     trees=trees)
+        return trees[lang]
+
     def _apply_localization(self, i18n, lang):
         if i18n:
             self.name = i18n.name
@@ -210,10 +252,22 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
         if not self.pk:
             return None
 
+        if only_active:
+            # the whole active tree of the menu is loaded once per language
+            # and shared with the returned items: get_childs() on them
+            # doesn't hit the database
+            childs = [i for i in self._get_tree(lang).get(self.pk, [])
+                      if not exclude or i.pk != exclude.pk]
+            # keep returning a queryset (as callers and templates expect),
+            # with its result cache already filled with the preloaded items
+            items = NavigationBarItem.objects.filter(pk__in=[i.pk for i in childs])\
+                                             .order_by('order')
+            items._result_cache = childs
+            items._prefetch_done = True
+            return items
+
         items = NavigationBarItem.objects.filter(parent=self,
                                                  menu_id=self.menu_id)
-        if only_active:
-            items = items.filter(is_active=True)
         if exclude:
             items = items.exclude(pk=exclude.pk)
 
@@ -251,15 +305,31 @@ class NavigationBarItem(TimeStampedModel, SortableModel, ActivableModel,
     def get_menu(self):
         return self.menu
 
-    def has_childs(self):
-        return True if NavigationBarItem.objects.filter(is_active=True,
-                                                        parent=self,
-                                                        menu=self.menu) else False
+    def _preloaded_childs(self):
+        """
+        active childs from an already loaded tree (any language),
+        None if no tree is loaded
+        """
+        trees = getattr(self, '_trees', None)
+        if not trees:
+            return None
+        return next(iter(trees.values())).get(self.pk, [])
 
-    def childs_count(self):
+    def has_childs(self):
+        childs = self._preloaded_childs()
+        if childs is not None:
+            return bool(childs)
         return NavigationBarItem.objects.filter(is_active=True,
                                                 parent=self,
-                                                menu=self.menu).count()
+                                                menu_id=self.menu_id).exists()
+
+    def childs_count(self):
+        childs = self._preloaded_childs()
+        if childs is not None:
+            return len(childs)
+        return NavigationBarItem.objects.filter(is_active=True,
+                                                parent=self,
+                                                menu_id=self.menu_id).count()
 
     def get_siblings_count(self):
         count = NavigationBarItem.objects.filter(parent=self.parent,

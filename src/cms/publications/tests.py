@@ -11,7 +11,7 @@ from cms.contexts.tests import ContextUnitTest
 from cms.contexts.utils import fill_created_modified_by
 from cms.medias.tests import MediaUnitTest
 from cms.menus.tests import MenuUnitTest
-from cms.pages.models import PageBlock, PagePublication
+from cms.pages.models import Page, PageBlock, PagePublication
 from cms.pages.tests import PageUnitTest
 from cms.templates.blocks import PublicationContentPlaceholderBlock
 from cms.templates.models import TemplateBlock
@@ -441,3 +441,75 @@ class PublicationUnitTest(TestCase):
                                               is_active=1)
         lm = block.render()
         assert lm
+
+
+from unittest import mock
+
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+
+class PublicationPreviewQueriesUnitTest(TestCase):
+
+    def _render_preview(self, pub):
+        """
+        calls load_publications_preview on the publication webpath and
+        reads from every item what a preview template typically shows.
+        Returns the number of queries and the publications
+        """
+        webpath = pub.related_contexts[0].webpath
+        req = RequestFactory().get('/')
+        req.LANGUAGE_CODE = 'en'
+        context = dict(request=req, webpath=webpath)
+        captured = {}
+
+        def fake_render(template, data, name=''):
+            captured.update(data)
+            return 'rendered'
+
+        with mock.patch('cms.publications.templatetags.unicms_publications.handle_faulty_templates',
+                        side_effect=fake_render):
+            with CaptureQueriesContext(connection) as ctx:
+                load_publications_preview(context=context, template='that.html')
+                pubs = []
+                for pub_context in captured['publications']:
+                    publication = pub_context.publication
+                    publication.image_url()
+                    [c.name for c in publication.categories]
+                    pub_context.url
+                    pubs.append(publication)
+        return len(ctx.captured_queries), pubs
+
+    def test_load_publications_preview_queries(self):
+        few, few_pubs = self._render_preview(PublicationUnitTest.create_pub(count=1, webpath_path='preview-few'))
+        many, many_pubs = self._render_preview(PublicationUnitTest.create_pub(count=5, webpath_path='preview-many'))
+        self.assertEqual(len(few_pubs), 1)
+        self.assertEqual(len(many_pubs), 5)
+        # number of queries doesn't depend on the number of publications
+        self.assertEqual(few, many)
+        # localized
+        self.assertEqual({p.title for p in many_pubs}, {'pub eng'})
+
+    def test_translate_as_prefetched(self):
+        pub = PublicationUnitTest.create_pub(count=1)
+        PublicationLocalization.objects.create(publication=pub, language='it',
+                                               title='pub ita', is_active=False)
+        pub = Publication.preview_related(Publication.objects.filter(pk=pub.pk)).get()
+        with self.assertNumQueries(0):
+            pub.translate_as('en')
+            self.assertEqual(pub.title, 'pub eng')
+            # inactive localization
+            pub.translate_as('it')
+            self.assertEqual(pub.title, 'pub eng')
+
+    def test_page_publications_prefetched(self):
+        pub = PublicationUnitTest.create_pub(count=1)
+        page = PageUnitTest.create_page()
+        PagePublication.objects.create(page=page, publication=pub, is_active=True)
+        page = Page.objects.get(pk=page.pk)
+        page_pubs = list(page.get_publications())
+        with self.assertNumQueries(0):
+            page_pubs[0].publication.translate_as('en')
+            self.assertEqual(page_pubs[0].publication.title, 'pub eng')
+            [c.name for c in page_pubs[0].publication.categories]
+            page_pubs[0].publication.image_url()

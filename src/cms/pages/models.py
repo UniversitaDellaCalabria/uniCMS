@@ -1,3 +1,4 @@
+import copy
 import logging
 import sys
 
@@ -179,16 +180,19 @@ class Page(TimeStampedModel, ActivableModel, AbstractDraftable,
         ordered = list(order_pk)
         ordered.sort(key=lambda x:x[0][0])
         _blocks = []
+        # all the blocks in a single query
+        blocks_by_pk = TemplateBlock.objects.in_bulk([item[0][1]
+                                                      for item in ordered])
         # add a on-the-fly section attribute on the blocks ...
         for item in ordered:
             block = item[0]
-            _block = TemplateBlock.objects.get(pk=block[1])
+            # a block can be in more sections: one instance for each
+            _block = copy.copy(blocks_by_pk[block[1]])
             _block.section = block[2]
             _blocks.append(_block)
 
-        if _blocks:
-            # cache result ...
-            setattr(self, f'_blocks_{section}', _blocks)
+        # cache result (empty too) ...
+        setattr(self, f'_blocks_{section}', _blocks)
         return _blocks
 
     def get_blocks_placeholders(self):
@@ -202,11 +206,16 @@ class Page(TimeStampedModel, ActivableModel, AbstractDraftable,
     def get_publications(self):
         if getattr(self, '_pubs', None): # pragma: no cover
             return self._pubs
-        self._pubs = PagePublication.objects.filter(page=self,
-                                                    is_active=True,
-                                                    publication__is_active=True).\
+        # avoid circular import
+        from cms.publications.models import Publication
+
+        pubs = PagePublication.objects.filter(page=self,
+                                              is_active=True,
+                                              publication__is_active=True).\
             select_related('publication').\
             order_by('order')
+        # images, categories and localizations without a query for each item
+        self._pubs = Publication.preview_related(pubs, prefix='publication__')
         return self._pubs
 
     def get_carousels(self):

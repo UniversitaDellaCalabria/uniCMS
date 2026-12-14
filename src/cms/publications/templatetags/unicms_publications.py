@@ -94,8 +94,11 @@ def load_publications_preview(context, template,
     pub_in_context = PublicationContext.objects.\
         filter(**query_params).\
         distinct().\
-        select_related('publication').\
+        select_related('publication', 'webpath', 'webpath__alias').\
         order_by('order','-date_start')
+    # images, categories and localizations without a query for each item
+    pub_in_context = Publication.preview_related(pub_in_context,
+                                                 prefix='publication__')
 
     if in_evidence:
         now = timezone.localtime()

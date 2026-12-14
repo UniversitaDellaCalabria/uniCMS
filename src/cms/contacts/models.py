@@ -2,6 +2,7 @@ import sys
 
 from django.conf import settings
 from django.db import models
+from django.db.models import Prefetch
 from django.utils.translation import gettext_lazy as _
 
 from cms.api.utils import check_user_permission_on_object
@@ -50,12 +51,18 @@ class Contact(ActivableModel, TimeStampedModel, CreatedModifiedBy,
         return self
 
     def get_infos(self, lang=settings.LANGUAGE):
-        infos = []
-        for i in self.contactinfo_set.filter(contact=self,
-                                             is_active=True)\
-                .order_by('order'):
-            infos.append(i.localized(lang=lang))
-        return infos
+        # localizations in a single query instead of one per info
+        i18n = ContactInfoLocalization.objects.filter(language=lang,
+                                                      is_active=True)\
+                                              .order_by('pk')
+        infos = self.contactinfo_set\
+                    .filter(is_active=True)\
+                    .prefetch_related(Prefetch('contactinfolocalization_set',
+                                               queryset=i18n,
+                                               to_attr='_i18n'))\
+                    .order_by('order')
+        return [i._apply_localization(i._i18n[0] if i._i18n else None)
+                for i in infos]
 
     def __str__(self):
         return self.name
@@ -98,15 +105,18 @@ class ContactInfo(ActivableModel, TimeStampedModel,
     class Meta:
         verbose_name_plural = _("Contact extra infos")
 
+    def _apply_localization(self, i18n):
+        if i18n:
+            self.label = i18n.label
+            self.value = i18n.value
+        return self
+
     def localized(self, lang=settings.LANGUAGE):
         i18n = ContactInfoLocalization.objects.filter(contact_info=self,
                                                       language=lang,
                                                       is_active=True)\
                                               .first()
-        if i18n:
-            self.label = i18n.label
-            self.value = i18n.value
-        return self
+        return self._apply_localization(i18n)
 
     def is_lockable_by(self, user):
         item = self.contact

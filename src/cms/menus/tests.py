@@ -179,6 +179,73 @@ class MenuTreeQueriesUnitTest(TestCase):
             self.assertEqual(node['name'], f'level {i}')
             self.assertEqual(node['link'], self.webpath.get_site_path())
 
+    def test_get_items_preloads_tree(self):
+        NavigationBarItemLocalization.objects.create(item=self.root, language='it',
+                                                     name='radice', is_active=True)
+        NavigationBarItemLocalization.objects.create(item=self.grandchild,
+                                                     language='it',
+                                                     name='nipote', is_active=True)
+        # tree (items + localizations) + root items
+        with self.assertNumQueries(3):
+            items = self.menu.get_items(lang='it', parent__isnull=True)
+        self.assertEqual([i.name for i in items], ['radice'])
+        # childs at any level come from the preloaded tree
+        with self.assertNumQueries(0):
+            childs = items[0].get_childs(lang='it')
+            self.assertEqual([c.name for c in childs], ['child'])
+            self.assertTrue(childs)
+            self.assertEqual(childs.count(), 1)
+            grandchilds = childs[0].get_childs(lang='it')
+            self.assertEqual([c.name for c in grandchilds], ['nipote'])
+            self.assertFalse(grandchilds[0].get_childs(lang='it'))
+            self.assertFalse(items[0].get_childs(lang='it', exclude=self.child))
+            # has_childs / childs_count from the preloaded tree
+            self.assertTrue(items[0].has_childs())
+            self.assertEqual(items[0].childs_count(), 1)
+            self.assertFalse(grandchilds[0].has_childs())
+        # another language (e.g. get_childs called in templates without
+        # arguments): its tree is loaded once and shared by all the items
+        with self.assertNumQueries(2):
+            childs_en = items[0].get_childs(lang='en')
+        self.assertEqual([c.name for c in childs_en], ['child'])
+        with self.assertNumQueries(0):
+            self.assertEqual([c.name for c in childs[0].get_childs(lang='en')],
+                             ['grandchild'])
+            self.assertEqual([c.name for c in childs_en[0].get_childs(lang='it')],
+                             ['nipote'])
+        # inactive items: read from database
+        self.assertEqual([c.name for c in items[0].get_childs(lang='it',
+                                                              only_active=False)],
+                         ['child', 'inactive'])
+
+    def test_get_childs_not_stale(self):
+        # an item not loaded with a tree doesn't keep it
+        self.assertEqual(list(self.grandchild.get_childs()), [])
+        self.assertFalse(self.grandchild.has_childs())
+        new = NavigationBarItem.objects.create(menu=self.menu, name='new',
+                                               parent=self.grandchild,
+                                               is_active=True)
+        self.assertEqual(list(self.grandchild.get_childs()), [new])
+        self.assertTrue(self.grandchild.has_childs())
+        self.assertEqual(self.grandchild.childs_count(), 1)
+
+    def test_get_childs_queries_on_childs(self):
+        # childs of an item not loaded with a tree share the loaded tree
+        with self.assertNumQueries(2):
+            childs = self.root.get_childs()
+        with self.assertNumQueries(0):
+            self.assertTrue(childs[0].has_childs())
+            self.assertEqual([c.name for c in childs[0].get_childs()],
+                             ['grandchild'])
+
+    def test_get_items_queries(self):
+        for i in range(5):
+            NavigationBarItem.objects.create(menu=self.menu, name=f'root {i}',
+                                             is_active=True)
+        with self.assertNumQueries(3):
+            items = self.menu.get_items(lang='it', parent__isnull=True)
+        self.assertEqual(len(items), 6)
+
     def test_item_in_childs(self):
         self.assertFalse(self.root.item_in_childs(None))
         self.assertTrue(self.root.item_in_childs(self.child))

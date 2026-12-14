@@ -1,6 +1,7 @@
 import logging
 
 from django.test import TestCase
+from django.utils import timezone
 
 from cms.medias.tests import MediaUnitTest
 
@@ -141,3 +142,70 @@ class CarouselUnitTest(TestCase):
     # test template tags
     # def test_load_carousel(self):
         # needs page
+
+
+class CarouselQueriesUnitTest(TestCase):
+
+    def setUp(self):
+        self.carousel = CarouselUnitTest.create_carousel()
+        self.media = MediaUnitTest.create_media()
+        self.media_it = MediaUnitTest.create_media(title='media it')
+
+    def _add_item(self, n, links=2):
+        item = CarouselItem.objects.create(carousel=self.carousel,
+                                           heading=f'heading {n}',
+                                           image=self.media,
+                                           order=n,
+                                           is_active=True)
+        CarouselItemLocalization.objects.create(carousel_item=item,
+                                                language='it',
+                                                heading=f'titolo {n}',
+                                                image=self.media_it,
+                                                is_active=True)
+        for l in range(links):
+            link = CarouselItemLink.objects.create(carousel_item=item,
+                                                   title=f'link {n}.{l}',
+                                                   url='/that/url',
+                                                   order=l,
+                                                   is_active=True)
+            CarouselItemLinkLocalization.objects.create(carousel_item_link=link,
+                                                        language='it',
+                                                        title=f'collegamento {n}.{l}',
+                                                        url='/it/url',
+                                                        is_active=True)
+        return item
+
+    def test_get_items_queries(self):
+        for n in range(4):
+            self._add_item(n)
+        # items, item localizations, links, link localizations
+        with self.assertNumQueries(4):
+            items = self.carousel.get_items(lang='it')
+            # images are already loaded
+            images = [(i.image.title, i.mobile_image) for i in items]
+        self.assertEqual([i.heading for i in items],
+                         ['titolo 0', 'titolo 1', 'titolo 2', 'titolo 3'])
+        self.assertEqual(images[0], ('media it', None))
+        self.assertEqual([l.title for l in items[0].links],
+                         ['collegamento 0.0', 'collegamento 0.1'])
+        self.assertEqual(items[0].links[0].url, '/it/url')
+
+    def test_get_items_not_localized(self):
+        self._add_item(0, links=1)
+        items = self.carousel.get_items(lang='fr')
+        self.assertEqual(items[0].heading, 'heading 0')
+        self.assertEqual(items[0].image, self.media)
+        self.assertEqual(items[0].links[0].title, 'link 0.0')
+
+    def test_get_items_filters(self):
+        item = self._add_item(0)
+        item.date_end = timezone.localtime() - timezone.timedelta(hours=1)
+        item.save()
+        inactive = self._add_item(1)
+        inactive.is_active = False
+        inactive.save()
+        CarouselItemLink.objects.filter(carousel_item=self._add_item(2),
+                                        order=1).update(is_active=False)
+        items = self.carousel.get_items(lang='it')
+        self.assertEqual([i.heading for i in items], ['titolo 2'])
+        self.assertEqual([l.title for l in items[0].links], ['collegamento 2.0'])

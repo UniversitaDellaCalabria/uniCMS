@@ -2,6 +2,7 @@ import sys
 
 from django.conf import settings
 from django.db import models
+from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -26,11 +27,39 @@ class Carousel(ActivableModel, TimeStampedModel, CreatedModifiedBy,
         verbose_name_plural = _("Carousels")
 
     def get_items(self, lang=settings.LANGUAGE):
+        # items, links and their localizations with a fixed number of queries
+        item_i18n = CarouselItemLocalization.objects\
+                                            .filter(language=lang,
+                                                    is_active=True)\
+                                            .select_related('image',
+                                                            'mobile_image')\
+                                            .order_by('pk')
+        link_i18n = CarouselItemLinkLocalization.objects\
+                                                .filter(language=lang,
+                                                        is_active=True)\
+                                                .order_by('pk')
+        links = CarouselItemLink.objects\
+                                .filter(is_active=True)\
+                                .prefetch_related(Prefetch('carouselitemlinklocalization_set',
+                                                           queryset=link_i18n,
+                                                           to_attr='_i18n'))\
+                                .order_by('order')
+        carousel_items = self.carouselitem_set\
+                             .filter(is_active=True)\
+                             .select_related('image', 'mobile_image')\
+                             .prefetch_related(Prefetch('carouselitemlocalization_set',
+                                                        queryset=item_i18n,
+                                                        to_attr='_i18n'),
+                                               Prefetch('carouselitemlink_set',
+                                                        queryset=links,
+                                                        to_attr='_active_links'))\
+                             .order_by('order')
         items = []
-        for i in self.carouselitem_set.filter(is_active=True).order_by('order'):
+        for i in carousel_items:
             if not i.is_published: continue
-            i.links = i.get_links(lang)
-            items.append(i.localized(lang=lang))
+            i.links = [link._apply_localization(link._i18n[0] if link._i18n else None)
+                       for link in i._active_links]
+            items.append(i._apply_localization(i._i18n[0] if i._i18n else None))
         return items
 
     def __str__(self):
@@ -69,11 +98,7 @@ class CarouselItem(ActivableModel, TimeStampedModel,
             links.append(i.localized(lang=lang))
         return links
 
-    def localized(self, lang=settings.LANGUAGE):
-        i18n = CarouselItemLocalization.objects.filter(carousel_item=self,
-                                                       language=lang,
-                                                       is_active=True)\
-                                                .first()
+    def _apply_localization(self, i18n):
         if i18n:
             self.image = i18n.image or self.image
             self.mobile_image = i18n.mobile_image or self.mobile_image
@@ -81,6 +106,13 @@ class CarouselItem(ActivableModel, TimeStampedModel,
             self.pre_heading = i18n.pre_heading
             self.description = i18n.description
         return self
+
+    def localized(self, lang=settings.LANGUAGE):
+        i18n = CarouselItemLocalization.objects.filter(carousel_item=self,
+                                                       language=lang,
+                                                       is_active=True)\
+                                                .first()
+        return self._apply_localization(i18n)
 
     def is_lockable_by(self, user):
         item = self.carousel
@@ -151,15 +183,18 @@ class CarouselItemLink(ActivableModel, TimeStampedModel, SortableModel,
         labels_dict = dict(CMS_LINKS_LABELS)
         return self.title if self.title_preset == 'custom' else labels_dict[self.title_preset]
 
+    def _apply_localization(self, i18n):
+        if i18n:
+            self.title = i18n.title
+            self.url = i18n.url
+        return self
+
     def localized(self, lang=settings.LANGUAGE):
         i18n = CarouselItemLinkLocalization.objects.filter(carousel_item_link=self,
                                                            language=lang,
                                                            is_active=True)\
                                                     .first()
-        if i18n:
-            self.title = i18n.title
-            self.url = i18n.url
-        return self
+        return self._apply_localization(i18n)
 
     def is_lockable_by(self, user):
         item = self.carousel_item.carousel

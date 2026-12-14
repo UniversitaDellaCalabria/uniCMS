@@ -1,6 +1,7 @@
 import sys
 
 from django.db import models
+from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
@@ -207,13 +208,36 @@ class Publication(AbstractPublication, CreatedModifiedBy, AbstractLockable):
         self._related_media_collections = pub_collections
         return self._related_media_collections
 
+    @staticmethod
+    def preview_related(queryset, prefix=''):
+        """
+        adds to a queryset (of publications or of a model
+        with a "publication" foreign key, with prefix='publication__')
+        what's needed to render a publication preview without
+        a query for each item: images, categories and localizations
+        """
+        localizations = PublicationLocalization.objects\
+                                               .filter(is_active=True)\
+                                               .order_by('pk')
+        return queryset.select_related(f'{prefix}preview_image',
+                                       f'{prefix}presentation_image')\
+                       .prefetch_related(f'{prefix}category',
+                                         Prefetch(f'{prefix}publicationlocalization_set',
+                                                  queryset=localizations,
+                                                  to_attr='_active_localizations'))
+
     def translate_as(self, lang):
         """
         returns translation if available
         """
-        trans = PublicationLocalization.objects.filter(publication=self,
-                                                       language=lang,
-                                                       is_active=True).first()
+        if hasattr(self, '_active_localizations'):
+            # prefetched by preview_related()
+            trans = next((i for i in self._active_localizations
+                          if i.language == lang), None)
+        else:
+            trans = PublicationLocalization.objects.filter(publication=self,
+                                                           language=lang,
+                                                           is_active=True).first()
         if trans:
             self.title = trans.title
             self.subheading = trans.subheading

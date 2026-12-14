@@ -86,3 +86,31 @@ class ContactUnitTest(TestCase):
         contact.__str__()
         contact.localized()
         contact.get_infos()
+
+
+class ContactQueriesUnitTest(TestCase):
+
+    def test_get_infos_queries(self):
+        contact = ContactUnitTest.create_contact()
+        for n in range(4):
+            info = ContactInfo.objects.create(contact=contact,
+                                              label=f'label {n}',
+                                              value=f'value {n}',
+                                              info_type='email',
+                                              order=n,
+                                              is_active=True)
+            if n % 2:
+                ContactInfoLocalization.objects.create(contact_info=info,
+                                                       language='it',
+                                                       label=f'etichetta {n}',
+                                                       value=f'valore {n}',
+                                                       is_active=True)
+        ContactInfo.objects.create(contact=contact, label='inactive',
+                                   value='inactive', info_type='email',
+                                   is_active=False)
+        # infos + their localizations
+        with self.assertNumQueries(2):
+            infos = contact.get_infos(lang='it')
+        self.assertEqual([i.label for i in infos],
+                         ['label 0', 'etichetta 1', 'label 2', 'etichetta 3'])
+        self.assertEqual(infos[1].value, 'valore 1')

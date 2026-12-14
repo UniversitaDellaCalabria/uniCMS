@@ -743,3 +743,52 @@ class PageUnitTest(TestCase):
 
         # oi = load_other_items_from_menu(**data)
         # assert oi
+
+
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+
+
+class PageBlocksQueriesUnitTest(TestCase):
+
+    def _page_with_blocks(self, count):
+        page = PageUnitTest.create_page()
+        for n in range(count):
+            block = TemplateUnitTest.create_block_template(name=f'block {n}')
+            PageBlock.objects.create(page=page, block=block,
+                                     section='section-1', order=n,
+                                     is_active=True)
+        return Page.objects.get(pk=page.pk)
+
+    def _count_queries(self, page):
+        with CaptureQueriesContext(connection) as ctx:
+            blocks = page.get_blocks()
+        return len(ctx.captured_queries), blocks
+
+    def test_get_blocks_queries(self):
+        few, few_blocks = self._count_queries(self._page_with_blocks(1))
+        many, many_blocks = self._count_queries(self._page_with_blocks(6))
+        self.assertEqual(len(many_blocks), len(few_blocks) + 5)
+        # number of queries doesn't depend on the number of blocks
+        self.assertEqual(few, many)
+
+    def test_get_blocks_same_block_in_more_sections(self):
+        page = PageUnitTest.create_page()
+        block = TemplateUnitTest.create_block_template(name='shared')
+        PageBlock.objects.create(page=page, block=block, section='section-1',
+                                 order=1, is_active=True)
+        PageBlock.objects.create(page=page, block=block, section='section-2',
+                                 order=2, is_active=True)
+        page = Page.objects.get(pk=page.pk)
+        shared = [b for b in page.get_blocks() if b.pk == block.pk]
+        self.assertEqual(sorted(b.section for b in shared),
+                         ['section-1', 'section-2'])
+
+    def test_get_blocks_empty_section_cached(self):
+        page = Page.objects.get(pk=PageUnitTest.create_page().pk)
+        self.assertEqual(page.get_blocks(section='not-existent'), [])
+        with self.assertNumQueries(0):
+            self.assertEqual(page.get_blocks(section='not-existent'), [])
+        # cache can be cleaned
+        page.clean_related_caches()
+        self.assertFalse(hasattr(page, '_blocks_not-existent'))
