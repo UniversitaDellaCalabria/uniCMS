@@ -361,8 +361,9 @@ class WebPathTreeQueriesUnitTest(TestCase):
         from . serializers import WebPathSerializer
         # content type cache
         WebPathSerializer(self._fresh(self.root)).data
+        leaf = self._fresh(self.leaf)
         with self.assertNumQueries(1):
-            data = WebPathSerializer(self._fresh(self.leaf)).data
+            data = WebPathSerializer(leaf).data
         depth, node = 0, data
         while isinstance(node['parent'], dict):
             node, depth = node['parent'], depth + 1
