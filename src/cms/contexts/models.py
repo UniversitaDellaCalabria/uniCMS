@@ -2,6 +2,7 @@ import logging
 import sys
 
 from django.db import models
+from django.db.models import Q
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.fields import GenericForeignKey
@@ -213,9 +214,87 @@ class WebPath(ActivableModel, TimeStampedModel, CreatedModifiedBy):
             raise Exception(f'Existent path "{self.fullpath}". Change it')
 
         super(WebPath, self).save(*args, **kwargs)
-        # update also its childs
-        for child_path in WebPath.objects.filter(parent=self):
-            child_path.save()
+        # update also its childs, only if their fullpath or site
+        # could be changed (the whole subtree is saved again)
+        if self._tree_values_changed():
+            for child_path in WebPath.objects.filter(parent=self):
+                # avoid a query to load the parent of each child
+                WebPath.parent.field.set_cached_value(child_path, self)
+                child_path.save()
+        self._loaded_tree_values = (self.fullpath, self.site_id)
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        # values that affect the childs, to know on save if they changed
+        instance._loaded_tree_values = (instance.__dict__.get('fullpath'),
+                                        instance.__dict__.get('site_id'))
+        return instance
+
+    def _tree_values_changed(self):
+        loaded = getattr(self, '_loaded_tree_values', None)
+        return loaded != (self.fullpath, self.site_id)
+
+    @staticmethod
+    def _ancestors_fullpaths(fullpath):
+        """
+        a parent fullpath always ends with '/' and is a prefix
+        of the child one: returns all the candidates
+        """
+        return [fullpath[:i + 1]
+                for i, char in enumerate(fullpath[:-1])
+                if char == '/']
+
+    @classmethod
+    def preload_ancestors(cls, webpaths):
+        """
+        loads with one query the ancestors of the given webpaths
+        (and, with one more query for each level of aliases, the
+        ancestors of their aliases) and puts them in the parent cache,
+        so that walking up the tree doesn't hit the database.
+        Ancestors not found (e.g. not updated fullpath) are still
+        loaded lazily by Django
+        """
+        known = {}
+        todo = [w for w in webpaths if w is not None]
+        while todo:
+            query = Q()
+            for webpath in todo:
+                known.setdefault(webpath.pk, webpath)
+                # first node of the chain with a parent not loaded yet
+                node, seen = webpath, set()
+                while node.parent_id and cls.parent.is_cached(node) and node.pk not in seen:
+                    seen.add(node.pk)
+                    node = node.parent
+                if node.parent_id and not cls.parent.is_cached(node):
+                    query |= Q(site_id=node.site_id,
+                               fullpath__in=cls._ancestors_fullpaths(node.fullpath))
+            if query:
+                for ancestor in cls.objects.filter(query)\
+                                           .select_related('site', 'alias__site'):
+                    known.setdefault(ancestor.pk, ancestor)
+            for webpath in known.values():
+                if webpath.parent_id in known and not cls.parent.is_cached(webpath):
+                    cls.parent.field.set_cached_value(webpath, known[webpath.parent_id])
+            # aliases are serialized with their ancestors too
+            todo = []
+            for webpath in list(known.values()):
+                if webpath.alias_id and cls.alias.is_cached(webpath) and \
+                   webpath.alias_id not in known:
+                    todo.append(webpath.alias)
+                    known[webpath.alias_id] = webpath.alias
+
+    def get_ancestors(self):
+        """
+        list of the ancestors, from the parent to the root
+        """
+        WebPath.preload_ancestors([self])
+        ancestors, seen, node = [], {self.pk}, self.parent
+        while node and node.pk not in seen:
+            ancestors.append(node)
+            seen.add(node.pk)
+            node = node.parent
+        return ancestors
 
     def get_parent_fullpath(self):
         return self.parent.get_full_path() if self.parent else ''
@@ -280,7 +359,11 @@ class WebPath(ActivableModel, TimeStampedModel, CreatedModifiedBy):
 
     def get_access_level(self):
         if self.access == '1':
-            return self.parent.get_access_level() if self.parent else '0'
+            if not self.parent_id:
+                return '0'
+            # inherited from the ancestors, loaded with a single query
+            WebPath.preload_ancestors([self])
+            return self.parent.get_access_level()
         for t in AUTH_USER_GROUPS:
             if self.access == t[0]:
                 return self.access
@@ -320,37 +403,42 @@ class EditorialBoardEditors(TimeStampedModel, CreatedModifiedBy, ActivableModel)
         # return max value
         if user.is_superuser: return 7
 
-        permissions = cls.objects.filter(user=user, is_active=True).\
-            order_by('-permission')
-        webpath_permission = permissions.filter(webpath=webpath).first()
-        if webpath_permission:
-            permission = webpath_permission.permission
-            # consider zero value?
-            if consider_zero and permission >= 0:
-                return permission
-            # or not
-            if not consider_zero and permission > 0:
-                return permission
+        # all the user permissions with a single query:
+        # the highest one for each webpath and the global one
+        permissions = {}
+        global_permission = None
+        for webpath_id, permission in cls.objects.filter(user=user, is_active=True)\
+                                                 .values_list('webpath_id', 'permission'):
+            if webpath_id is None:
+                if global_permission is None or permission > global_permission:
+                    global_permission = permission
+            elif permission > permissions.get(webpath_id, permission - 1):
+                permissions[webpath_id] = permission
 
-        # search for user permissions in webpath parents
+        webpath_permission = permissions.get(webpath.pk)
+        if webpath_permission is not None:
+            # consider zero value?
+            if consider_zero and webpath_permission >= 0:
+                return webpath_permission
+            # or not
+            if not consider_zero and webpath_permission > 0:
+                return webpath_permission
+
+        # search for user permissions in webpath parents:
+        # the nearest parent with a permission greater than zero decides.
         # select only permissions on descendants (2,5,7)
         # refer cms.contexts.settings.CMS_CONTEXT_PERMISSIONS
-        parent_permission = cls.get_permission(webpath=webpath.parent,
-                                               user=user,
-                                               check_all=False,
-                                               consider_zero=False)
-        if parent_permission in (2, 5, 7):
-            return parent_permission
+        if permissions:
+            for ancestor in webpath.get_ancestors():
+                parent_permission = permissions.get(ancestor.pk)
+                if parent_permission is not None and parent_permission > 0:
+                    if parent_permission in (2, 5, 7):
+                        return parent_permission
+                    break
 
         # search for global permissions
-        result = None
-        if check_all:
-            all_permissions = permissions.filter(webpath=None)
-            for entry in all_permissions:
-                if result is None or entry.permission > result:
-                    result = entry.permission
-            if result is not None:
-                return result
+        if check_all and global_permission is not None:
+            return global_permission
 
         return -1
 

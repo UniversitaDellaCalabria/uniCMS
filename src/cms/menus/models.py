@@ -72,9 +72,12 @@ class NavigationBar(TimeStampedModel, ActivableModel, CreatedModifiedBy,
         tree = NavigationBarItem.load_tree(menu_id=self.pk,
                                            lang=lang,
                                            only_active=only_active)
-        data = [root.serialize(deep=True, lang=lang,
-                               only_active=only_active, tree=tree)
-                for root in tree.get(None, [])]
+        data = []
+        for root in tree.get(None, []):
+            root._apply_localization(root._i18n[0] if root._i18n else None,
+                                     lang)
+            data.append(root.serialize(deep=True, lang=lang,
+                                       only_active=only_active, tree=tree))
         return dict(name=self.name, is_active=self.is_active, childs=data)
 
     def get_menu(self):

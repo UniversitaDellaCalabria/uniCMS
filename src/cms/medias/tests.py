@@ -10,7 +10,9 @@ from shutil import copyfile
 
 from . models import Media, MediaCollection, MediaCollectionItem, ValidationError, validate_file_size, validate_image_size_ratio
 from . validators import validate_file_extension
+from . serializers import MediaSerializer
 from . settings import FILE_MAX_SIZE
+from . utils import get_media_image_size
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -108,6 +110,33 @@ class MediaUnitTest(TestCase):
                                    kwargs={'unique_code': media.uuid}))
         # redirect to media file
         self.assertEqual(response.status_code, 302)
+
+    def test_media_image_size(self):
+        media = MediaUnitTest.create_media()
+        # stored mime type
+        Media.objects.filter(pk=media.pk).update(file_type='image/jpeg')
+        media = Media.objects.get(pk=media.pk)
+        size = get_media_image_size(media)
+        self.assertEqual(len(size), 2)
+        self.assertTrue(all(isinstance(i, int) and i > 0 for i in size))
+        self.assertEqual(MediaSerializer(media).data['file_dimensions'],
+                         f'{size[0]}px*{size[1]}px')
+        # no mime type: image detected by its header
+        media.file_type = None
+        self.assertEqual(get_media_image_size(media), size)
+        # not an image by mime type: the file is not read
+        media.file_type = 'application/pdf'
+        self.assertIsNone(get_media_image_size(media))
+        self.assertEqual(MediaSerializer(media).data['file_dimensions'], '')
+
+    def test_media_image_size_not_image(self):
+        media = MediaUnitTest.create_media(file=f'{settings.MEDIA_ROOT}/unit_tests/icon_small.arj')
+        media.file_type = None
+        self.assertIsNone(get_media_image_size(media))
+        # missing file
+        missing = Media(title='missing', file='unit_tests/missing.jpg',
+                        file_type='image/jpeg')
+        self.assertIsNone(get_media_image_size(missing))
 
     def tearDown(self):
         match = f'{settings.MEDIA_ROOT}/medias/{timezone.now().year}/eventi_*.*'

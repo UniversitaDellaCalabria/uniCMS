@@ -516,6 +516,23 @@ class PublicationListsQueriesUnitTest(TestCase):
             self.assertIn(f"{item['publication']['id']}-{item['publication']['slug']}",
                           item['path'])
 
+    def test_api_publications_by_context_category(self):
+        pub = PublicationUnitTest.create_pub(count=2, webpath_path='api-category')
+        webpath = pub.get_publication_context().webpath
+        category = pub.category.first()
+
+        def results(category_id):
+            url = reverse('unicms_api:api-news-by-contexts-category',
+                          kwargs={'webpath_id': webpath.pk,
+                                  'category': category_id})
+            res = Client().get(url)
+            self.assertEqual(res.status_code, 200)
+            return res.json()['results']
+
+        # category in the URL filters the publications
+        self.assertEqual(len(results(category.pk)), 2)
+        self.assertEqual(results(category.pk + 1000), [])
+
     def _rss_queries(self, count, path):
         from cms.publications.handlers import PublicationRssHandler
 

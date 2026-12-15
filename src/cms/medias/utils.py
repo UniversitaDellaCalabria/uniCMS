@@ -39,6 +39,24 @@ def get_image_width_height(fopen):
         return pil.size
 
 
+def get_media_image_size(media):
+    """
+    width and height of an image media, or None.
+    Uses the mime type stored on upload (if any)
+    and reads only the image header, not the whole file
+    """
+    if media.file_type and media.file_type not in FILETYPE_IMAGE:
+        return None
+    try:
+        media.file.open('rb')
+        with Image.open(media.file) as image:
+            return image.size
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    finally:
+        media.file.close()
+
+
 def to_webp(fobj):
     byte_io = BytesIO()
     im = Image.open(fobj)

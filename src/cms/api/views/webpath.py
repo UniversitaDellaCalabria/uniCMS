@@ -51,7 +51,7 @@ class WebpathList(UniCMSListCreateAPIView):
             if not site.is_managed_by(self.request.user):
                 raise LoggedPermissionDenied(classname=self.__class__.__name__,
                                              resource=site)
-            return WebPath.objects.filter(site=site)
+            return WebPath.objects.filter(site=site).select_related('site', 'alias__site')
         return WebPath.objects.none() # pragma: no cover
 
     def post(self, request, *args, **kwargs):
@@ -105,7 +105,7 @@ class WebpathView(UniCMSCachedRetrieveUpdateDestroyAPIView):
         if not site.is_managed_by(self.request.user):
             raise LoggedPermissionDenied(classname=self.__class__.__name__,
                                          resource=site)
-        return get_object_or_404(WebPath, pk=pk, site=site)
+        return get_object_or_404(WebPath.objects.select_related('site', 'alias__site'), pk=pk, site=site)
 
     def patch(self, request, *args, **kwargs):
         item = self.get_object()
@@ -200,7 +200,7 @@ class WebpathOptionList(UniCMSListSelectOptionsAPIView):
             if not site.is_managed_by(self.request.user):
                 raise LoggedPermissionDenied(classname=self.__class__.__name__,
                                              resource=site)
-            return WebPath.objects.filter(site=site)
+            return WebPath.objects.filter(site=site).select_related('site', 'alias__site')
         return WebPath.objects.none()# pragma: no cover
 
 
@@ -215,7 +215,7 @@ class WebpathAllOptionList(UniCMSListSelectOptionsAPIView):
     description = ""
     search_fields = ['name','path']
     serializer_class = WebPathSelectOptionsSerializer
-    queryset = WebPath.objects.all()
+    queryset = WebPath.objects.select_related('site', 'alias__site')
     schema = EditorialBoardWebpathAllOptionListSchema()
 
 
@@ -273,7 +273,7 @@ class WebpathAllList(generics.ListAPIView):
     """
     description = ""
     serializer_class = WebPathSerializer
-    queryset = WebPath.objects.all()
+    queryset = WebPath.objects.select_related('site', 'alias__site')
     schema = EditorialBoardWebpathAllListSchema()
     permission_classes = [IsAdminUser]
     filter_backends = [filters.SearchFilter,
@@ -412,7 +412,7 @@ class WebpathReadOnlyView(APIView):
 
     def get_object(self):
         pk = self.kwargs['pk']
-        return get_object_or_404(WebPath, pk=pk, is_active=True)
+        return get_object_or_404(WebPath.objects.select_related('site', 'alias__site'), pk=pk, is_active=True)
 
     def get(self, request, *args, **kwargs):
         item = self.get_object()

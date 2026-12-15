@@ -141,6 +141,8 @@ class MenuTreeQueriesUnitTest(TestCase):
         self.assertEqual(childs[0].language, 'it')
         # all levels of the serialized tree are localized
         data = self.menu.serialize(lang='it')
+        # root without localization keeps its name
+        self.assertEqual(data['childs'][0]['name'], 'root')
         self.assertEqual(data['childs'][0]['childs'][0]['name'], 'figlio')
         self.assertEqual(data['childs'][0]['childs'][0]['childs'][0]['name'],
                          'nipote')
@@ -161,6 +163,16 @@ class MenuTreeQueriesUnitTest(TestCase):
         data = self.menu.serialize(only_active=False)
         names = [c['name'] for c in data['childs'][0]['childs']]
         self.assertEqual(names, ['child', 'inactive'])
+
+    def test_serialize_localized_roots(self):
+        NavigationBarItemLocalization.objects.create(item=self.root, language='it',
+                                                     name='radice',
+                                                     url='https://example.org/it',
+                                                     is_active=True)
+        data = self.menu.serialize(lang='it')
+        self.assertEqual(data['childs'][0]['name'], 'radice')
+        self.assertEqual(data['childs'][0]['url'], 'https://example.org/it')
+        self.assertEqual(self.menu.serialize(lang='en')['childs'][0]['name'], 'root')
 
     def test_serialize_queries(self):
         # items + localizations, regardless of the tree size

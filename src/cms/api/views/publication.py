@@ -72,7 +72,8 @@ class ApiPublicationsByContext(generics.ListAPIView):
     def get_queryset(self):
         query_params = publication_context_base_filter()
         query_params.update({'webpath__pk': self.kwargs['webpath_id']})
-        category = self.request.GET.get('category')
+        # category in URL (ApiPublicationsByContextCategory) or in querystring
+        category = self.kwargs.get('category') or self.request.GET.get('category')
         if category:
             query_params['publication__category__pk'] = category
         # related objects read by the serializers,

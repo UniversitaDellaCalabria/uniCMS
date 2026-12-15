@@ -43,6 +43,8 @@ def language_menu(context, template=None):
 def breadcrumbs(webpath, template=None, leaf=None):
     template = template or 'breadcrumbs.html'
     # crumbs = _build_breadcrumbs(webpath.fullpath)
+    # all the parents with a single query
+    WebPath.preload_ancestors([webpath])
     crumbs = _build_breadcrumbs(webpath)
     if leaf: # pragma: no cover
         for i in leaf.breadcrumbs:

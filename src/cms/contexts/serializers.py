@@ -55,6 +55,14 @@ class ParentForeignKey(serializers.PrimaryKeyRelatedField):
         return None # pragma: no cover
 
 
+class WebPathListSerializer(serializers.ListSerializer):
+    def to_representation(self, data):
+        items = list(data.all() if hasattr(data, 'all') else data)
+        # parents of all the items with a single query
+        WebPath.preload_ancestors(items)
+        return super().to_representation(items)
+
+
 class WebPathSerializer(UniCMSCreateUpdateSerializer, UniCMSContentTypeClass):
 
     site = WebSiteForeignKey()
@@ -62,6 +70,7 @@ class WebPathSerializer(UniCMSCreateUpdateSerializer, UniCMSContentTypeClass):
 
     class Meta:
         model = WebPath
+        list_serializer_class = WebPathListSerializer
         fields = ['id',
                   'site',
                   'name',
@@ -79,6 +88,9 @@ class WebPathSerializer(UniCMSCreateUpdateSerializer, UniCMSContentTypeClass):
                   'is_active']
 
     def to_representation(self, instance):
+        # parents chain (and aliases ones) with a single query,
+        # instead of one for each level. No queries if already loaded
+        WebPath.preload_ancestors([instance])
         data = super().to_representation(instance)
         if instance.parent:
             parent = WebPathSerializer(instance.parent)

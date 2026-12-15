@@ -11,7 +11,7 @@ from taggit.serializers import (TagListSerializerField,
                                            TaggitSerializer)
 
 from . models import Media, MediaCollection, MediaCollectionItem
-from . utils import get_image_width_height
+from . utils import get_media_image_size
 
 
 class MediaCollectionForeignKey(serializers.PrimaryKeyRelatedField):
@@ -31,15 +31,8 @@ class MediaSerializer(UniCMSCreateUpdateSerializer,
         data['file'] = secure_url(data['file'])
         data['file_size'] = instance.file_size_kb
         data['static_path'] = reverse('unicms_medias:media-file', kwargs={'unique_code': instance.uuid})
-        try:
-            size = get_image_width_height(instance.file)
-            if size:
-                w,y = size
-                data['file_dimensions'] = f'{w}px*{y}px'
-            else:
-                data['file_dimensions'] = ''
-        except FileNotFoundError: # pragma: no cover
-            data['file_dimensions'] = ''
+        size = get_media_image_size(instance)
+        data['file_dimensions'] = f'{size[0]}px*{size[1]}px' if size else ''
         return data
 
     class Meta:

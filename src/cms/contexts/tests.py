@@ -3,7 +3,9 @@ import logging
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import connection
 from django.test import RequestFactory, TestCase
+from django.test.utils import CaptureQueriesContext
 
 from . exceptions import ReservedWordException
 from . models import *
@@ -221,3 +223,176 @@ class ContextUnitTest(TestCase):
         lm = language_menu(context=template_context)
         assert lm and isinstance(lm, dict)
     # end Template tags tests
+
+
+class WebPathTreeQueriesUnitTest(TestCase):
+
+    def setUp(self):
+        self.root = ContextUnitTest.create_webpath(name='root', path='/')
+        self.nodes = [self.root]
+        parent = self.root
+        for i in range(5):
+            parent = ContextUnitTest.create_webpath(name=f'level {i}',
+                                                    path=f'level-{i}',
+                                                    parent=parent)
+            self.nodes.append(parent)
+        self.leaf = parent
+        self.user = ContextUnitTest.create_user(username='tree-editor')
+
+    def _fresh(self, webpath):
+        return WebPath.objects.select_related('site', 'alias__site')\
+                              .get(pk=webpath.pk)
+
+    def _permission(self, webpath, **kwargs):
+        return EditorialBoardEditors.get_permission(webpath=self._fresh(webpath),
+                                                    user=self.user,
+                                                    **kwargs)
+
+    def test_get_ancestors(self):
+        leaf = self._fresh(self.leaf)
+        with self.assertNumQueries(1):
+            ancestors = leaf.get_ancestors()
+        self.assertEqual(ancestors, list(reversed(self.nodes[:-1])))
+        # already loaded
+        with self.assertNumQueries(0):
+            leaf.get_ancestors()
+            leaf.parent.parent.site
+        self.assertEqual(self._fresh(self.root).get_ancestors(), [])
+
+    def test_get_ancestors_partially_loaded(self):
+        # parent already loaded: its ancestors are loaded with one query
+        leaf = WebPath.objects.select_related('parent').get(pk=self.leaf.pk)
+        with self.assertNumQueries(1):
+            ancestors = leaf.get_ancestors()
+        self.assertEqual(ancestors, list(reversed(self.nodes[:-1])))
+
+    def test_get_ancestors_stale_fullpath(self):
+        # ancestors not found by fullpath are loaded lazily
+        WebPath.objects.filter(pk=self.nodes[2].pk).update(fullpath='/stale/')
+        leaf = self._fresh(self.leaf)
+        self.assertEqual(leaf.get_ancestors(), list(reversed(self.nodes[:-1])))
+
+    def test_preload_ancestors_aliases(self):
+        alias = ContextUnitTest.create_webpath(name='alias', path='alias',
+                                               parent=self.leaf)
+        aliased = ContextUnitTest.create_webpath(name='aliased', path='aliased',
+                                                 parent=self.nodes[1],
+                                                 alias=alias)
+        aliased = self._fresh(aliased)
+        # aliased ancestors + alias ancestors
+        with self.assertNumQueries(2):
+            WebPath.preload_ancestors([aliased])
+        with self.assertNumQueries(0):
+            self.assertEqual(aliased.alias.get_ancestors()[0], self.leaf)
+            self.assertEqual(aliased.get_ancestors()[0], self.nodes[1])
+
+    def test_breadcrumbs_queries(self):
+        leaf = self._fresh(self.leaf)
+        with self.assertNumQueries(1):
+            html = breadcrumbs(webpath=leaf)
+        for node in self.nodes:
+            self.assertIn(node.get_full_path(), html)
+
+    def test_get_access_level(self):
+        # default access ('1') is inherited from the ancestors
+        self.assertEqual(self._fresh(self.leaf).get_access_level(), '0')
+        WebPath.objects.filter(pk=self.nodes[1].pk).update(access='2')
+        leaf = self._fresh(self.leaf)
+        with self.assertNumQueries(1):
+            self.assertEqual(leaf.get_access_level(), '2')
+        self.assertEqual(self._fresh(self.root).get_access_level(), '0')
+
+    def test_get_permission(self):
+        self.assertEqual(EditorialBoardEditors.get_permission(webpath=None,
+                                                              user=self.user), -1)
+        # no permissions
+        self.assertEqual(self._permission(self.leaf), -1)
+        # global permission
+        EditorialBoardEditors.objects.create(user=self.user, permission=1,
+                                             webpath=None, is_active=True)
+        self.assertEqual(self._permission(self.leaf), 1)
+        self.assertEqual(self._permission(self.leaf, check_all=False), -1)
+        # permission on descendants in an ancestor
+        EditorialBoardEditors.objects.create(user=self.user, permission=7,
+                                             webpath=self.nodes[1],
+                                             is_active=True)
+        self.assertEqual(self._permission(self.leaf), 7)
+        self.assertEqual(self._permission(self.nodes[1]), 7)
+        self.assertEqual(self._permission(self.root), 1)
+        # zero values in the ancestors are ignored
+        EditorialBoardEditors.objects.create(user=self.user, permission=0,
+                                             webpath=self.nodes[4],
+                                             is_active=True)
+        self.assertEqual(self._permission(self.leaf), 7)
+        self.assertEqual(self._permission(self.nodes[4]), 0)
+        self.assertEqual(self._permission(self.nodes[4], consider_zero=False), 7)
+        # the nearest ancestor with a permission decides,
+        # even if it isn't a permission on descendants
+        EditorialBoardEditors.objects.create(user=self.user, permission=3,
+                                             webpath=self.nodes[3],
+                                             is_active=True)
+        self.assertEqual(self._permission(self.leaf), 1)
+        self.assertEqual(self._permission(self.leaf, check_all=False), -1)
+        # webpath permission: the highest one, inactive ones ignored
+        for permission, is_active in ((2, True), (4, True), (6, False)):
+            EditorialBoardEditors.objects.create(user=self.user,
+                                                 permission=permission,
+                                                 webpath=self.leaf,
+                                                 is_active=is_active)
+        self.assertEqual(self._permission(self.leaf), 4)
+        # superuser
+        self.user.is_superuser = True
+        self.assertEqual(self._permission(self.leaf), 7)
+
+    def test_get_permission_queries(self):
+        EditorialBoardEditors.objects.create(user=self.user, permission=7,
+                                             webpath=self.root, is_active=True)
+        leaf = self._fresh(self.leaf)
+        # permissions + ancestors, regardless of the tree depth
+        with self.assertNumQueries(2):
+            self.assertEqual(EditorialBoardEditors.get_permission(webpath=leaf,
+                                                                  user=self.user), 7)
+        # permission on the webpath: ancestors are not needed
+        with self.assertNumQueries(1):
+            self.assertEqual(EditorialBoardEditors.get_permission(webpath=self.root,
+                                                                  user=self.user), 7)
+
+    def test_serializer_queries(self):
+        from . serializers import WebPathSerializer
+        # content type cache
+        WebPathSerializer(self._fresh(self.root)).data
+        with self.assertNumQueries(1):
+            data = WebPathSerializer(self._fresh(self.leaf)).data
+        depth, node = 0, data
+        while isinstance(node['parent'], dict):
+            node, depth = node['parent'], depth + 1
+        self.assertEqual(depth, 5)
+        self.assertEqual(node['id'], self.root.pk)
+
+        items = list(WebPath.objects.filter(pk__in=[n.pk for n in self.nodes])
+                                    .select_related('site', 'alias__site'))
+        with self.assertNumQueries(1):
+            data = WebPathSerializer(items, many=True).data
+        self.assertEqual(len(data), len(self.nodes))
+
+    def test_save_updates_childs(self):
+        node = self._fresh(self.nodes[1])
+        node.path = 'renamed'
+        node.save()
+        for child in self.nodes[2:]:
+            self.assertTrue(WebPath.objects.get(pk=child.pk)
+                                           .fullpath.startswith('/renamed/'))
+        self.assertEqual(WebPath.objects.get(pk=self.leaf.pk).fullpath,
+                         '/renamed/level-1/level-2/level-3/level-4/')
+
+    def test_save_without_tree_changes(self):
+        # childs are not saved again if fullpath and site don't change
+        node = self._fresh(self.nodes[1])
+        node.name = 'new name'
+        with CaptureQueriesContext(connection) as node_ctx:
+            node.save()
+        leaf = self._fresh(self.leaf)
+        leaf.name = 'new name'
+        with CaptureQueriesContext(connection) as leaf_ctx:
+            leaf.save()
+        self.assertEqual(len(node_ctx), len(leaf_ctx))
